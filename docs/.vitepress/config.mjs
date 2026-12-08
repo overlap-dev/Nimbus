@@ -194,6 +194,10 @@ export default withMermaid(defineConfig({
                             text: "getEnv",
                             link: "/guide/core/get-env",
                         },
+                        {
+                            text: "Test Scenarios",
+                            link: "/guide/core/scenario",
+                        },
 
                     ],
                 },
