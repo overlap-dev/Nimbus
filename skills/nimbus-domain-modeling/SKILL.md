@@ -51,7 +51,7 @@ When the user states how something works, check whether the code agrees. If you 
 
 When a term or the domain logic is resolved, update the ESDM files in `docs/domain-model/model/` right there. Don't batch these up — capture them as they happen. Use the format in [ESDM-FORMAT.md](./ESDM-FORMAT.md).
 
-`docs/domain-model/model/` should be totally devoid of implementation details. Do not treat `docs/domain-model/model/` as a spec, a scratch pad, or a repository for implementation decisions. It is for documenting the domain from a business and process perspective. It has to be understood by all stakeholders not only engineers.
+`docs/domain-model/model/` should be totally devoid of implementation details. Do not treat `docs/domain-model/model/` as a spec, a scratch pad, or a repository for implementation decisions. It is for documenting the domain from a business and process perspective. It has to be understood by all stakeholders not only engineers. A rule that depends on another unit is written the same way: state what holds when the Command is accepted, and leave the enforcement (streams, preconditions, read models) to the code.
 
 ### Offer ADRs sparingly
 

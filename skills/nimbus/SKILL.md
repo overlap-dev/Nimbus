@@ -32,4 +32,4 @@ Read the relevant constructs in `docs/domain-model/model/` for the work in scope
 
 Follow [PROJECT-STRUCTURE.md](./PROJECT-STRUCTURE.md) (wins over official example layouts). Implement each construct as mapped in [ESDM-MAPPING.md](./ESDM-MAPPING.md) — ESDM names the _what_; Nimbus Glossary names the _how_.
 
-**Done when:** every file sits in the correct kind folder, and every in-scope ESDM construct has a matching Nimbus composition from the mapping.
+**Done when:** every file sits in the correct kind folder, every in-scope ESDM construct has a matching Nimbus composition from the mapping, and every fact a handler takes from outside the stream it writes to is replayed and pinned in its write ([CROSS-STREAM-RULES.md](./CROSS-STREAM-RULES.md)), unless the user chose EventQL for it.

@@ -6,12 +6,12 @@ Nimbus has no Aggregate / Policy / Process Manager classes — each construct is
 
 ## Consistency units
 
-| ESDM                             | Nimbus                                                                                                                                                                                                                                                                 |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Aggregate**                    | One **subject** stream. `core/domain/<name>.state.ts` holds state + `applyEventToState`. Each `core/commands/<command>.command.ts` holds the schema and pure function (state + command → events). Shell handler: replay → core → `writeEvents` with **preconditions**. |
-| **Dynamic Consistency Boundary** | Same folder shape as an Aggregate; shell derives the subject set from the command. No fixed precondition recipe — see below.                                                                                                                                           |
-| **Process Manager**              | `pm-` unit: process `state` + `applyEventToState` in core; shell event handlers observe, persist instance state, emit **commands** via the command **router**.                                                                                                         |
-| **Read Model**                   | `rm-` unit: shell **projection** + MongoDB **repository** + **collection** definition; **queries** read the repository only.                                                                                                                                           |
+| ESDM                             | Nimbus                                                                                                                                                                                                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Aggregate**                    | One **subject** stream for its state. `core/domain/<name>.state.ts` holds state + `applyEventToState`. Each `core/commands/<command>.command.ts` holds the schema and pure function (state + command → events). Shell handler: replay → core → `writeEvents` with **preconditions**. |
+| **Dynamic Consistency Boundary** | Same folder shape as an Aggregate; shell derives the subject set from the command. No fixed precondition recipe — see below.                                                                                                                                                         |
+| **Process Manager**              | `pm-` unit: process `state` + `applyEventToState` in core; shell event handlers observe, persist instance state, emit **commands** via the command **router**.                                                                                                                       |
+| **Read Model**                   | `rm-` unit: shell **projection** + MongoDB **repository** + **collection** definition; **queries** read the repository only.                                                                                                                                                         |
 
 ## Messages
 
@@ -45,7 +45,11 @@ Nimbus has no Aggregate / Policy / Process Manager classes — each construct is
 
 An Aggregate locks **one** subject. A DCB locks a **runtime-chosen set** of resources in one atomic `writeEvents`. There is no fixed precondition pattern — that is the point of a DCB: the boundary follows the use case.
 
-**Rule of thumb:** compose whatever EventSourcingDB preconditions the case needs (`isSubjectPristine`, `isSubjectPopulated`, `isSubjectOnEventId`, `isEventQlQueryTrue`, …) so every involved resource is covered before the write commits.
+**Rule of thumb:** compose the EventSourcingDB subject preconditions the case needs (`isSubjectPristine`, `isSubjectPopulated`, `isSubjectOnEventId`) so every involved resource is covered before the write commits. How a replayed subject is pinned: [CROSS-STREAM-RULES.md](./CROSS-STREAM-RULES.md).
+
+## Cross-stream rules
+
+A handler of any unit that decides on a fact outside the stream it writes to (a unique value, another unit's state, a set of other units) replays that fact as **evidence** and **pins** it in the same `writeEvents`: [CROSS-STREAM-RULES.md](./CROSS-STREAM-RULES.md).
 
 ## Flow reminder
 

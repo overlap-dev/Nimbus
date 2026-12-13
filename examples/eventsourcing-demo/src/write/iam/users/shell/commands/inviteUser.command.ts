@@ -1,15 +1,20 @@
+import { Exception } from '@nimbus-cqrs/core';
 import {
-    getEventSourcingDBClient,
+    eventSourcingDBEventToNimbusEvent,
+    readEvents,
     writeEvents,
 } from '@nimbus-cqrs/eventsourcingdb';
-import { isSubjectPristine } from 'eventsourcingdb';
+import { DbApiError, ErrorCode, isSubjectPristine } from 'eventsourcingdb';
 import { ulid } from 'ulid';
 import {
     type InviteUserCommand,
     inviteUser,
 } from '../../core/commands/inviteUser.command.ts';
 import type { UserState } from '../../core/domain/user.state.ts';
-import { USER_INVITED_EVENT_TYPE } from '../../core/events/userInvited.event.ts';
+import {
+    applyEntryToUserEmailClaim,
+    userEmailClaimSubject,
+} from '../../core/domain/userEmail.claim.ts';
 
 // This is the handler for the user invite command.
 // We place the handler in the shell as it coordinates all the side effectful operations.
@@ -31,43 +36,73 @@ export const inviteUserCommandHandler = async (command: InviteUserCommand) => {
     // As the email address of a user should be unique and the
     // core inviteUser() function wants to know this information.
     // We have to check if the email address is not already used.
-    // In this demo we simply count the number of
-    // user invited events that have the same email address.
     //
-    // Be aware that this might not be enough.
-    // In case you can delete a user or and want to free the email
-    // you would also need to include those events to
-    // rebuild the state.
+    // Every email address has its own claim stream which tells us
+    // who holds the address. We replay this stream the same way
+    // we replay the events of a user. It only ever contains the
+    // entries of this one address, so the check stays fast no matter
+    // how many events the event store holds.
+    // core/domain/userEmail.claim.ts
+    const emailClaimSubject = userEmailClaimSubject(command.data.email);
+    let emailHolderId: string | null = null;
 
-    let isEmailPristine: boolean = false;
+    for await (const eventSourcingDBEvent of readEvents(emailClaimSubject, {
+        recursive: false,
+    })) {
+        const entry = eventSourcingDBEventToNimbusEvent(eventSourcingDBEvent);
 
-    const eventSourcingDBClient = getEventSourcingDBClient();
-
-    for await (const row of eventSourcingDBClient.runEventQlQuery(`
-        FROM e IN events
-	    WHERE e.type == "${USER_INVITED_EVENT_TYPE}" AND e.data.payload.email == "${command.data.email.toLowerCase()}"
-		PROJECT INTO {
-			total: COUNT()
-		}
-      `)) {
-        const total = (row as { total: number }).total;
-        isEmailPristine = total === 0;
+        emailHolderId = applyEntryToUserEmailClaim(emailHolderId, entry);
     }
 
     // We call the core logic with the initial state and the command data.
-    const events = inviteUser(state, command, isEmailPristine);
+    const events = inviteUser(state, command, emailHolderId === null);
 
     // We persist the events the core logic produced.
+    //
+    // IMPORTANT: We use two isSubjectPristine preconditions
+    // from EventSourcingDB to ensure consistency.
+    // The first one makes sure there is no user with the new id yet.
+    // The second one makes sure the claim stream of the email address
+    // is still as empty as we have just seen it.
+    // If another command claimed the address in the meantime
+    // the write will fail and none of the events is stored.
+    // In this case we throw a proper exception and the
+    // client need to handle it.
+    //
     // writeEvents returns the written events including the
-    // server-assigned ids. The id of the last written event is
-    // the revision of the user, which a client needs for commands
-    // that use the isSubjectOnEventId precondition.
-    const writtenEvents = await writeEvents(events, [
-        isSubjectPristine(events[0].subject),
-    ]);
+    // server-assigned ids. The id of the last event written for
+    // the user is the revision of the user, which a client needs
+    // for commands that use the isSubjectOnEventId precondition.
+    // This is the first event, as the second one belongs to the
+    // claim stream of the email address.
+    try {
+        const writtenEvents = await writeEvents(events, [
+            isSubjectPristine(events[0].subject),
+            isSubjectPristine(emailClaimSubject),
+        ]);
 
-    return {
-        userId: state.id,
-        revision: writtenEvents[writtenEvents.length - 1].id,
-    };
+        return {
+            userId: state.id,
+            revision: writtenEvents[0].id,
+        };
+    } catch (error) {
+        // EventSourcingDB reports a violated precondition as a
+        // DbApiError with the preconditionViolated error code.
+        if (
+            error instanceof DbApiError &&
+            error.code === ErrorCode.preconditionViolated
+        ) {
+            throw new Exception(
+                'CONFLICT',
+                'The email address is already used',
+                {
+                    errorCode: 'EMAIL_ALREADY_USED',
+                    email: command.data.email,
+                },
+                409,
+            );
+        }
+
+        throw error;
+    }
 };

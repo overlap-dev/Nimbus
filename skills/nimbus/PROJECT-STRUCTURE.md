@@ -89,6 +89,7 @@ agg-<name>/
     ├── stores/                    # If operational stores in addition to the event store are needed
     │   └── <name>.repository.ts   # MongoDBRepository subclass
     │   └── <name>.collection.ts   # deployMongoCollection (schema + indexes)
+    ├── replay.ts                  # replay + append of the unit's streams, with preconditions
     ├── http.ts
     └── command.router.ts
 ```
@@ -175,7 +176,8 @@ Default for ACL / customer-supplier: adapting side's context edge, not `shared/`
 
 Pattern: `/<bounded-context>/<stream>/<id>`
 - The stream segment is the consistency unit’s name in plural form. The kind prefix is stripped. E.g. (`agg-user` → `/iam/users`, not `/iam/user`).
-- One aggregate instance = one subject stream; every event for that instance shares the subject.
+- One aggregate instance = one subject stream; every event that builds its state shares the subject.
+- Beside that stream a unit may keep claim, membership, and index streams, each on its own subject: [CROSS-STREAM-RULES.md](./CROSS-STREAM-RULES.md).
 - Observers subscribe at `/<bounded-context>/<stream>` with `recursive: true` to receive all instances.
 
 ```
