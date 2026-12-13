@@ -2,6 +2,10 @@ import { commandSchema, createEvent, Exception } from '@nimbus-cqrs/core';
 import { z } from 'zod';
 import type { UserState } from '../domain/user.state.ts';
 import {
+    type UserEmailClaimedEntry,
+    userEmailClaimed,
+} from '../domain/userEmail.claim.ts';
+import {
     USER_INVITED_EVENT_TYPE,
     type UserInvitedEvent,
 } from '../events/userInvited.event.ts';
@@ -51,6 +55,11 @@ export type InviteUserCommand = z.infer<typeof inviteUserCommandSchema>;
 // be enough. But in this case it could also be important to know if the
 // requested email address is still pristine in the system.
 //
+// Inviting a user also claims the email address. So next to the
+// user invited event we return the entry for the claim stream of
+// the address. Both are written together, this way an address is
+// never used without being claimed.
+//
 // Test all business scenarios dead simple with unit tests.
 //
 // GIVEN: state = A
@@ -61,7 +70,7 @@ export const inviteUser = (
     state: UserState,
     command: InviteUserCommand,
     isEmailPristine: boolean,
-): [UserInvitedEvent] => {
+): [UserInvitedEvent, UserEmailClaimedEntry] => {
     const email = command.data.email.toLowerCase();
 
     if (!isEmailPristine) {
@@ -90,5 +99,5 @@ export const inviteUser = (
         },
     });
 
-    return [userInvitedEvent];
+    return [userInvitedEvent, userEmailClaimed(userInvitedEvent)];
 };

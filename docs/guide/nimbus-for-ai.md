@@ -125,7 +125,7 @@ Nimbus does not ship classes like `Aggregate` or `ProcessManager`. So the `nimbu
 | Process Manager | The process state and its reducer live in the core. Shell event handlers observe events, persist the process state and send commands through the command **router**.                                             |
 | Policy          | A stateless handler in the shell of the unit that owns the target command. It observes an event and issues that command through the command **router**.                                                          |
 
-The complete rules are part of the `nimbus` skill. Have a look at [PROJECT-STRUCTURE.md](https://github.com/overlap-dev/Nimbus/blob/main/skills/nimbus/PROJECT-STRUCTURE.md) and [ESDM-MAPPING.md](https://github.com/overlap-dev/Nimbus/blob/main/skills/nimbus/ESDM-MAPPING.md) for all the details.
+The complete rules are part of the `nimbus` skill. Have a look at [PROJECT-STRUCTURE.md](https://github.com/overlap-dev/Nimbus/blob/main/skills/nimbus/PROJECT-STRUCTURE.md), [ESDM-MAPPING.md](https://github.com/overlap-dev/Nimbus/blob/main/skills/nimbus/ESDM-MAPPING.md) and [CROSS-STREAM-RULES.md](https://github.com/overlap-dev/Nimbus/blob/main/skills/nimbus/CROSS-STREAM-RULES.md) for all the details.
 
 This structure is stricter than the layout of the demo in the [In Depth Example](/guide/in-depth-example). When the two disagree the structure of the skill wins.
 

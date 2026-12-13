@@ -34,8 +34,9 @@ All paths below are under [`examples/eventsourcing-demo`](https://github.com/ove
 | Write router         | [`src/write/commandRouter.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/commandRouter.ts#L4-L30)                                                        | Command router             |
 | Read router          | [`src/read/queryRouter.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/read/queryRouter.ts#L4-L30)                                                              | Query router               |
 | Invite HTTP          | [`src/write/iam/users/shell/http.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/shell/http.ts#L28-L49)                                         | `/invite-user` route       |
-| Invite shell handler | [`inviteUser.command.ts` (shell)](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/shell/commands/inviteUser.command.ts#L23-L73)                      | `inviteUserCommandHandler` |
-| Invite core          | [`inviteUser.command.ts` (core)](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/commands/inviteUser.command.ts#L60-L94)                        | `inviteUser`               |
+| Invite shell handler | [`inviteUser.command.ts` (shell)](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/shell/commands/inviteUser.command.ts#L28-L108)                     | `inviteUserCommandHandler` |
+| Invite core          | [`inviteUser.command.ts` (core)](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/commands/inviteUser.command.ts#L69-L103)                       | `inviteUser`               |
+| Email claim          | [`userEmail.claim.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/domain/userEmail.claim.ts#L17-L82)                                       | Claim stream of an email   |
 | Accept shell handler | [`acceptUserInvitation.command.ts` (shell)](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/shell/commands/acceptUserInvitation.command.ts#L17-L103) | Replay + persist           |
 | State reducer        | [`user.state.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/domain/user.state.ts#L20-L39)                                                 | `applyEventToUserState`    |
 | Users projection     | [`users.projection.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/read/iam/users/projections/users.projection.ts#L28-L70)                                      | `projectUsers`             |
@@ -389,7 +390,7 @@ If validation fails, the router throws - and remember, our `onError` handler tur
 
 ### Step 4 - The Handler Lives in the Shell
 
-The handler for `inviteUser` is in [`src/write/iam/users/shell/commands/inviteUser.command.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/shell/commands/inviteUser.command.ts#L23-L73). Its job is _coordination_, not business logic:
+The handler for `inviteUser` is in [`src/write/iam/users/shell/commands/inviteUser.command.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/shell/commands/inviteUser.command.ts#L28-L108). Its job is _coordination_, not business logic:
 
 ```typescript
 export const inviteUserCommandHandler = async (command: InviteUserCommand) => {
@@ -397,48 +398,95 @@ export const inviteUserCommandHandler = async (command: InviteUserCommand) => {
         id: ulid(),
     };
 
-    let isEmailPristine: boolean = false;
+    const emailClaimSubject = userEmailClaimSubject(command.data.email);
+    let emailHolderId: string | null = null;
 
-    const eventSourcingDBClient = getEventSourcingDBClient();
+    for await (const eventSourcingDBEvent of readEvents(emailClaimSubject, {
+        recursive: false,
+    })) {
+        const entry = eventSourcingDBEventToNimbusEvent(eventSourcingDBEvent);
 
-    for await (const row of eventSourcingDBClient.runEventQlQuery(`
-        FROM e IN events
-        WHERE e.type == "${USER_INVITED_EVENT_TYPE}" AND e.data.payload.email == "${command.data.email.toLowerCase()}"
-        PROJECT INTO {
-            total: COUNT()
-        }
-      `)) {
-        const total = (row as { total: number }).total;
-        isEmailPristine = total === 0;
+        emailHolderId = applyEntryToUserEmailClaim(emailHolderId, entry);
     }
 
-    const events = inviteUser(state, command, isEmailPristine);
+    const events = inviteUser(state, command, emailHolderId === null);
 
-    const writtenEvents = await writeEvents(events, [
-        isSubjectPristine(events[0].subject),
-    ]);
+    try {
+        const writtenEvents = await writeEvents(events, [
+            isSubjectPristine(events[0].subject),
+            isSubjectPristine(emailClaimSubject),
+        ]);
 
-    return {
-        userId: state.id,
-        revision: writtenEvents[writtenEvents.length - 1].id,
-    };
+        return {
+            userId: state.id,
+            revision: writtenEvents[0].id,
+        };
+    } catch (error) {
+        if (
+            error instanceof DbApiError &&
+            error.code === ErrorCode.preconditionViolated
+        ) {
+            throw new Exception(
+                "CONFLICT",
+                "The email address is already used",
+                {
+                    errorCode: "EMAIL_ALREADY_USED",
+                    email: command.data.email,
+                },
+                409
+            );
+        }
+
+        throw error;
+    }
 };
 ```
 
 Four steps of meaningful work:
 
 1. **Build initial state.** Inviting a user starts a brand-new lifecycle, so we mint a fresh `ulid()` (a sortable, URL-safe id) and start with an empty `UserState`. There is nothing to load from the event log yet.
-2. **Gather the facts the core needs.** An email address should only be invited once. The core has to know if the address is still free, but it is not allowed to do I/O. So the shell asks EventSourcingDB with a small EventQL query that counts the `UserInvited` events with the same email address.
+2. **Gather the facts the core needs.** An email address should only be invited once. The core has to know if the address is still free, but it is not allowed to do I/O. So the shell replays the **claim stream** of the email address. We will look at it right below.
 3. **Call the core.** `inviteUser(state, command, isEmailPristine)` returns the events that should be appended. The handler does not know what those events look like or why they were chosen. That is the core's job.
-4. **Persist the events.** `writeEvents` appends the events to EventSourcingDB and returns them with the ids the server assigned. The second argument is an array of preconditions and we will look at it in a second. The id of the last written event is the user's **revision**, which we hand back to the caller. It will matter when we accept the invitation.
+4. **Persist the events.** `writeEvents` appends the events to EventSourcingDB and returns them with the ids the server assigned. The second argument is an array of preconditions and we will look at it in a second. The id of the last event written for the user is the user's **revision**, which we hand back to the caller. It will matter when we accept the invitation.
+
+#### The Claim Stream of an Email Address
+
+The events of a user live under the subject of that user. They can not tell us if another user already has the same email address. So every email address gets a small stream of its own, a **claim stream**. It holds one entry for the user that claimed the address. The pieces live in [`src/write/iam/users/core/domain/userEmail.claim.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/domain/userEmail.claim.ts#L17-L82):
+
+```typescript
+export const userEmailClaimSubject = (email: string): string => {
+    const key = createHash("sha256").update(email.toLowerCase()).digest("hex");
+
+    return `/user-emails/${key}`;
+};
+
+export const applyEntryToUserEmailClaim = (
+    holderId: string | null,
+    entry: Event
+): string | null => {
+    if (isUserEmailClaimedEntry(entry)) {
+        return entry.data.userId;
+    }
+
+    return holderId;
+};
+```
+
+A subject does not allow characters like `@`, so the address itself can not be part of it. We use a hash of the lower-cased address instead. This way `Jane@Example.com` and `jane@example.com` end up on the same stream.
+
+The reducer is the same idea as "state is a fold over events", just much smaller. The state of a claim stream is the id of the user that holds the address, or `null` as long as the address is free.
+
+::: tip Why not simply query for the email address?
+EventSourcingDB could also answer this question with an [EventQL](https://docs.eventsourcingdb.io/reference/eventql/) query that searches all events for the email address. But such a query gets slower with every event you store. A claim stream only ever contains the entries of one address, so the check costs the same on day one and after millions of events.
+:::
 
 ::: tip Keep in mind
-Counting the `UserInvited` events is enough for this demo. If your application can delete users and wants to free their email address again, those events have to be part of the check as well.
+The demo never frees an email address again. If your application can delete users or change their address, write a `released` entry to the claim stream and handle it in the reducer.
 :::
 
 ### Step 5 - The Pure Core Does the Thinking
 
-The core function lives in [`src/write/iam/users/core/commands/inviteUser.command.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/commands/inviteUser.command.ts#L60-L94). It is the entire business definition of "what does it mean to invite a user".
+The core function lives in [`src/write/iam/users/core/commands/inviteUser.command.ts`](https://github.com/overlap-dev/Nimbus/blob/main/examples/eventsourcing-demo/src/write/iam/users/core/commands/inviteUser.command.ts#L69-L103). It is the entire business definition of "what does it mean to invite a user".
 
 ```typescript
 // GIVEN: state = A
@@ -449,7 +497,7 @@ export const inviteUser = (
     state: UserState,
     command: InviteUserCommand,
     isEmailPristine: boolean
-): [UserInvitedEvent] => {
+): [UserInvitedEvent, UserEmailClaimedEntry] => {
     const email = command.data.email.toLowerCase();
 
     if (!isEmailPristine) {
@@ -478,7 +526,7 @@ export const inviteUser = (
         },
     });
 
-    return [userInvitedEvent];
+    return [userInvitedEvent, userEmailClaimed(userInvitedEvent)];
 };
 ```
 
@@ -486,25 +534,34 @@ Take a moment to appreciate what is _not_ in this function. There is no database
 
 The arguments of the function define all the information the business rules need. Most of the time the state and the command are enough. Here the core also wants to know if the email address is still free, so the shell passes that fact in as `isEmailPristine`. If it is not, the core throws a `CONFLICT` exception and no event is produced.
 
+The function returns two things. The first one is the `UserInvited` event. The second one is the entry for the claim stream of the email address, built by `userEmailClaimed`. Inviting a user and claiming the address belong together, so the core hands back both and the shell writes them in one go.
+
 The `subject` field on the event is also worth pausing on. It is the address inside the event log where this event will live: `/users/abc`. Every event we ever write for this user will share this subject. That is what makes "give me everything that happened to user `abc`" a fast operation.
 
-### Step 6 - Writing Events with a Precondition
+### Step 6 - Writing Events with Preconditions
 
 Back in the handler:
 
 ```typescript
 const writtenEvents = await writeEvents(events, [
     isSubjectPristine(events[0].subject),
+    isSubjectPristine(emailClaimSubject),
 ]);
 ```
 
-`isSubjectPristine` says: "only succeed if the log under this subject is currently empty." Because we just generated a fresh `ulid()`, that should always be true. If it somehow is not - say, two requests arrived at the same millisecond and we hit the astronomically unlikely id collision - the write fails loudly instead of silently corrupting the log. Belt and suspenders.
+`isSubjectPristine` says: "only succeed if the log under this subject is currently empty." We use it twice.
+
+The first precondition guards the subject of the new user. Because we just generated a fresh `ulid()`, that should always be true. If it somehow is not - say, two requests arrived at the same millisecond and we hit the astronomically unlikely id collision - the write fails loudly instead of silently corrupting the log. Belt and suspenders.
+
+The second precondition guards the claim stream of the email address, and this one does real work. Imagine two admins inviting `jane@example.com` at the same instant. Both handlers replay the claim stream, both see it empty, and both ask the core, which says yes twice. Without the precondition both writes would succeed and Jane would exist twice. With it, EventSourcingDB accepts only the first write. For the second one the claim stream is not empty anymore, so the whole write is rejected and neither the event nor the entry is stored. The handler turns that into the same `409` the core would have thrown.
+
+That is the pattern to remember: whatever the handler read to make the decision gets a precondition on the write. EventSourcingDB checks all preconditions and stores all events of one `writeEvents` call atomically.
 
 The full set of write helpers and preconditions is documented at [Write Events](/guide/eventsourcingdb/write-events).
 
 ### Step 7 - What Is Now in the Event Log?
 
-After this command succeeds, the event log contains one new entry under subject `/users/abc`:
+After this command succeeds, the event log contains one new event under subject `/users/abc`:
 
 ```
 subject: /users/abc
@@ -517,7 +574,16 @@ data:
   invitedAt: 2026-04-24T09:14:00.000Z
 ```
 
-That is the only artifact this command produced. There is no row in any "users" table yet. The read side has not heard anything yet. That is fine - the projection will catch up in a moment. For now, the truth lives in the event log, where it belongs.
+And one new entry on the claim stream of the email address:
+
+```
+subject: /user-emails/9f2c...
+type:    at.overlap.nimbus.user-email-claimed
+data:
+  userId: abc
+```
+
+These are the only artifacts this command produced. There is no row in any "users" table yet. The read side has not heard anything yet. That is fine - the projection will catch up in a moment. For now, the truth lives in the event log, where it belongs.
 
 ::: tip Try it locally
 With the demo running, you can fire this command from your terminal:
@@ -1014,11 +1080,11 @@ sequenceDiagram
 
     Client->>Hono: POST /command/.../invite-user
     Hono->>Cmd: route(InviteUserCommand)
-    Cmd->>ESDB: is the email still free?
-    ESDB-->>Cmd: yes
+    Cmd->>ESDB: replay the claim stream of the email
+    ESDB-->>Cmd: no entries
     Cmd->>Core: inviteUser(state, command, isEmailPristine)
-    Core-->>Cmd: [UserInvitedEvent]
-    Cmd->>ESDB: writeEvents([UserInvitedEvent])
+    Core-->>Cmd: [UserInvitedEvent, UserEmailClaimedEntry]
+    Cmd->>ESDB: writeEvents([UserInvitedEvent, UserEmailClaimedEntry])
     ESDB-->>Cmd: ok
     Cmd-->>Hono: { userId, revision }
     Hono-->>Client: 200 OK
@@ -1099,6 +1165,7 @@ Two layers, and they pay off very differently.
 | **Query**            | A typed request to read state. Routed to one handler.                                                           |
 | **Subject**          | The address inside the event log where related events live (e.g. `/users/abc`).                                 |
 | **Revision**         | The id of the last event written under a subject. Used for optimistic concurrency.                              |
+| **Claim stream**     | A small stream per unique value (e.g. an email address) that records who holds it.                              |
 | **Projection**       | A function that consumes events from the log and writes a queryable view (often into a different database).     |
 | **Reducer**          | A function `(state, event) => newState` that folds events into state.                                           |
 | **Pure core**        | The business logic, written as pure functions with no I/O.                                                      |
